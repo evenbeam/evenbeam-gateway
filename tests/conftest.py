@@ -78,11 +78,14 @@ class FakeUpstreams:
 
     def __init__(self):
         self.requests: list[httpx.Request] = []
+        self.ollama_down = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         url = str(request.url)
         body = json.loads(request.content or b"{}") if request.method == "POST" else {}
+        if self.ollama_down and url.startswith("http://ollama"):
+            raise httpx.ConnectError("no route", request=request)
         if url == "http://ollama/api/tags":
             return httpx.Response(
                 200, json={"models": [{"name": "qwen2.5:7b"}, {"name": "phi3:mini"}]}

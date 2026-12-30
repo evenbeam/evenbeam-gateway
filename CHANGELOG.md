@@ -8,6 +8,7 @@
 - `PUT /admin/egress` also changes the mode. `EGRESS_LOCKED=true` keeps the mode of the installation.
 
 ### Fixed
+- `/api/tags` lists the models of the other providers when Ollama does not answer.
 - The image owns `/var/lib/evenbeam-gateway`. Before, the gateway could not save a change to a Docker volume.
 
 

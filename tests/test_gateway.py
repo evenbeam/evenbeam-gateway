@@ -289,6 +289,14 @@ def test_api_tags_alias_names_its_upstream_model_and_provider(make_client):
     assert alias["details"] == {"provider": "mock"}
 
 
+def test_the_other_models_stay_in_the_list_without_ollama(make_client, upstreams):
+    upstreams.ollama_down = True
+    with make_client(egress={"mode": "local-only"}) as c:
+        response = c.get("/api/tags", headers=auth("bot"))
+    assert response.status_code == 200
+    assert [m["name"] for m in response.json()["models"]] == ["mock"]
+
+
 def test_api_pull_needs_admin(make_client):
     with make_client() as c:
         r = c.post("/api/pull", json={"name": "phi3"}, headers=auth("ci"))

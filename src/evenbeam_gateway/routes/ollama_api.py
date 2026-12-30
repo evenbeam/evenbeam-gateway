@@ -56,7 +56,10 @@ class OllamaRoutes:
         try:
             upstream = await provider.list_tags()
         except self.service.UPSTREAM_ERRORS as exc:
-            raise GatewayError(502, "upstream_unreachable", str(exc)) from exc
+            # The aliases of the other providers work without Ollama.
+            upstream, failed = [], exc
+        else:
+            failed = None
         models = [m for m in upstream if key.allows_model(m.get("name", ""))]
         known = {m.get("name") for m in models}
         for alias, spec in self.service.config.models.items():
@@ -72,6 +75,8 @@ class OllamaRoutes:
                         "details": {"provider": spec.provider},
                     }
                 )
+        if failed is not None and not models:
+            raise GatewayError(502, "upstream_unreachable", str(failed)) from failed
         return {"models": models}
 
     async def chat(self, request: Request) -> Response | dict[str, Any]:
