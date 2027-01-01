@@ -113,6 +113,8 @@ class GatewayConfig(BaseModel):
     secret_file: str = ""
     # True: an admin cannot change the egress mode in the app.
     egress_locked: bool = False
+    # The pages /docs, /redoc and /openapi.json. They need no key.
+    api_docs: bool = True
     # When False, requests without a key are accepted as an anonymous key.
     # Only for local development; the platform stack sets it to True.
     require_auth: bool = True
@@ -145,6 +147,8 @@ class GatewayConfig(BaseModel):
             self.state_file = state_file
         if secret_file := os.getenv("GATEWAY_SECRET_FILE"):
             self.secret_file = secret_file
+        if (docs := os.getenv("API_DOCS")) is not None:
+            self.api_docs = docs.strip().lower() not in ("0", "false", "no")
         if (locked := os.getenv("EGRESS_LOCKED")) is not None:
             self.egress_locked = locked.strip().lower() in ("1", "true", "yes")
         if (require_auth := os.getenv("GATEWAY_REQUIRE_AUTH")) is not None:
