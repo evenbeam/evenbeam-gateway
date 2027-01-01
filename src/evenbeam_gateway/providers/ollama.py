@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from ..errors import UpstreamError
 from ..models import ChatMessages, ChatResult, StreamEvent
 from .base import Provider
 
@@ -16,6 +17,7 @@ from .base import Provider
 class OllamaProvider(Provider):
     API_PREFIX = "/api"
     FORWARDED_OPTIONS = ("temperature", "top_p", "seed")
+    LOADED_TIMEOUT_S = 2.0
 
     async def chat(self, model: str, request: dict[str, Any]) -> ChatResult:
         response = await self.client.post(
@@ -28,6 +30,7 @@ class OllamaProvider(Provider):
             prompt_tokens=data.get("prompt_eval_count", 0) or 0,
             completion_tokens=data.get("eval_count", 0) or 0,
             finish_reason=self._finish_reason(data),
+            load_s=self._load_s(data),
         )
 
     async def stream(
@@ -52,7 +55,20 @@ class OllamaProvider(Provider):
                         prompt_tokens=chunk.get("prompt_eval_count", 0) or 0,
                         completion_tokens=chunk.get("eval_count", 0) or 0,
                         finish_reason=self._finish_reason(chunk),
+                        load_s=self._load_s(chunk),
                     )
+
+    async def is_loaded(self, model: str) -> bool:
+        """An answer from the server in a millisecond or two."""
+        try:
+            response = await self.client.get(
+                self._url("/ps"), timeout=self.LOADED_TIMEOUT_S
+            )
+            self.raise_for(response)
+            loaded = {item.get("name") for item in response.json().get("models") or []}
+        except (httpx.HTTPError, UpstreamError, ValueError):
+            return True  # not known: no time is taken off
+        return bool(loaded & {model, f"{model}:latest"})
 
     async def list_models(self) -> list[str]:
         return [model["name"] for model in await self.list_tags()]
@@ -106,6 +122,10 @@ class OllamaProvider(Provider):
         if stop := request.get("stop"):
             options["stop"] = stop if isinstance(stop, list) else [stop]
         return options
+
+    @staticmethod
+    def _load_s(data: dict[str, Any]) -> float:
+        return (data.get("load_duration") or 0) / 1e9
 
     @staticmethod
     def _finish_reason(data: dict[str, Any]) -> str:

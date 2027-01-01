@@ -72,6 +72,8 @@ class ChatResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: str = "stop"
+    # Seconds that the server says it needed to have the model in memory.
+    load_s: float = 0.0
 
 
 @dataclass
@@ -82,6 +84,7 @@ class StreamEvent:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: str | None = None
+    load_s: float = 0.0
 
 
 @dataclass
@@ -109,8 +112,14 @@ class RequestContext:
     paced_s: float = 0.0
     # Seconds that retries after a 429 or 5xx slept inside the upstream call.
     retry_wait_s: float = 0.0
+    # The model was not in memory when the request came.
+    cold: bool = False
+    load_ended: bool = False
+    # Seconds of a cold request until the model was in memory.
+    load_s: float = 0.0
 
     UPSTREAM_SECONDS_HEADER: ClassVar[str] = "X-Upstream-Seconds"
+    LOAD_SECONDS_HEADER: ClassVar[str] = "X-Load-Seconds"
 
     @property
     def total_tokens(self) -> int:
@@ -127,8 +136,20 @@ class RequestContext:
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
 
+    def record_load(self, load_s: float) -> None:
+        """A server reports some load time for a model in memory too: that
+        is part of each answer and stays in its time."""
+        if self.cold:
+            self.load_s = load_s
+
+    def first_token_time(self) -> float | None:
+        if self.first_token_seconds is None:
+            return None
+        return max(0.0, self.first_token_seconds - self.load_s)
+
     def upstream_seconds(self) -> float | None:
-        """Time with the provider, without retry waits.
+        """Time with the provider, without retry waits and without the load
+        of a model that was not in memory.
 
         Pacing, slot and retry waits are queueing: they depend on the load
         of the gateway, not on the model. An evaluation measures the model.
@@ -136,13 +157,16 @@ class RequestContext:
         if not (self.upstream_started_at and self.upstream_ended_at):
             return None
         elapsed = self.upstream_ended_at - self.upstream_started_at
-        return max(0.0, elapsed - self.retry_wait_s)
+        return max(0.0, elapsed - self.retry_wait_s - self.load_s)
 
     def timing_headers(self) -> dict[str, str]:
         seconds = self.upstream_seconds()
         if seconds is None:
             return {}
-        return {self.UPSTREAM_SECONDS_HEADER: f"{seconds:.4f}"}
+        headers = {self.UPSTREAM_SECONDS_HEADER: f"{seconds:.4f}"}
+        if self.load_s:
+            headers[self.LOAD_SECONDS_HEADER] = f"{self.load_s:.4f}"
+        return headers
 
     def overhead_seconds(self, ended_at: float) -> float | None:
         """Time spent in the gateway outside the upstream call."""

@@ -29,6 +29,7 @@ from .egress import EgressPolicy
 from .errors import GatewayError, UpstreamError
 from .keys import KeyStore
 from .limits import RateLimiter, TokenEstimator
+from .loads import ModelLoads
 from .metrics import GatewayMetrics
 from .models import (
     ApiKey,
@@ -71,6 +72,7 @@ class GatewayService:
         self.keys = keys
         self.limiter = limiter
         self.slots = slots or MemorySlots()
+        self.loads = ModelLoads()
         self.pacer = pacer or MemoryPacer()
         self.metrics = metrics
         self.settings = LiveSettings(
@@ -411,6 +413,7 @@ class GatewayService:
 
     async def chat(self, context: RequestContext, body: dict[str, Any]) -> ChatResult:
         """Call the provider for a complete answer, then do the accounting."""
+        await self.loads.begin(context)
         context.mark_upstream_start()
         waits = RetryWaits.start()
         try:
@@ -419,8 +422,10 @@ class GatewayService:
             raise await self.fail(context, exc) from exc
         finally:
             context.retry_wait_s = waits.seconds
+            self.loads.end(context)
         context.mark_upstream_end()
         context.record_usage(result.prompt_tokens, result.completion_tokens)
+        context.record_load(result.load_s)
         await self.finish(context)
         return result
 
@@ -428,6 +433,7 @@ class GatewayService:
         self, context: RequestContext, body: dict[str, Any]
     ) -> AsyncIterator[StreamEvent]:
         """Stream the provider answer. The accounting runs when the stream ends."""
+        await self.loads.begin(context)
         context.mark_upstream_start()
         try:
             async for event in context.provider.stream(context.upstream_model, body):
@@ -437,6 +443,8 @@ class GatewayService:
                     context.record_usage(
                         event.prompt_tokens, event.completion_tokens or 0
                     )
+                if event.load_s:
+                    context.record_load(event.load_s)
                 yield event
         except self.UPSTREAM_ERRORS as exc:
             context.status = "upstream_error"
@@ -452,6 +460,7 @@ class GatewayService:
         if context.first_token_seen:
             return
         context.first_token_seen = True
+        self.loads.end(context)
         if context.upstream_started_at:
             context.first_token_seconds = max(
                 0.0,
@@ -487,6 +496,7 @@ class GatewayService:
         if context.finished:
             return
         context.finished = True
+        self.loads.end(context)
         ended_at = time.perf_counter()
         # The slot goes back first, so an accounting error cannot keep it.
         if context.slot is not None:

@@ -46,6 +46,11 @@ class Provider(ABC):
             finish_reason=result.finish_reason,
         )
 
+    async def is_loaded(self, model: str) -> bool:
+        """False when the model must load before it can answer. A provider
+        that does not tell counts as ready."""
+        return True
+
     async def list_models(self) -> list[str]:
         return []
 

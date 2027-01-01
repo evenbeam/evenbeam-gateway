@@ -95,7 +95,7 @@ docker run -p 8080:8080 -v $PWD/config/keys.yaml:/etc/evenbeam-gateway/keys.yaml
 | GET | `/health` | Gives status, egress mode and the number of loaded keys. No key is necessary. |
 | GET | `/metrics` | Gives Prometheus metrics. |
 | GET | `/v1/models` | Lists the models that the key can use. |
-| POST | `/v1/chat/completions` | OpenAI chat format. `stream: true` gives server-sent events. With `stream_options.include_usage`, the last chunk has the tokens and `x_evenbeam: {upstream_s, first_token_s}`: the time with the provider and the time to the first token, without the waits for pacing, a slot or retries. |
+| POST | `/v1/chat/completions` | OpenAI chat format. `stream: true` gives server-sent events. With `stream_options.include_usage`, the last chunk has the tokens and `x_evenbeam: {upstream_s, first_token_s, load_s}`: the time with the provider and the time to the first token, without the waits for pacing, a slot or retries. `load_s` is the time to load a local model that was not in memory. The other two times do not include it. |
 | GET | `/api/tags` | Ollama model list with digests, filtered by the key. Aliases are added with their upstream model (`model`) and provider (`details.provider`). |
 | POST | `/api/chat`, `/api/generate` | Ollama format. Ollama models pass through. Other providers are translated. |
 | POST | `/api/embed`, `/api/embeddings` | Ollama embeddings. |
@@ -190,7 +190,7 @@ providers:
 - If the provider asks for a longer wait than `max_retry_wait_s`, the caller gets the error at once.
 - The default is `max_retries: 0`: the error goes to the caller.
 
-A complete (not streamed) answer has the header `X-Upstream-Seconds`: the time with the provider. It does not include the wait for a start time, a concurrency slot or a retry. An evaluation reads latency from this header, so the load of the gateway does not change the latency of the model.
+A complete (not streamed) answer has the header `X-Upstream-Seconds`: the time with the provider. It does not include the wait for a start time, a concurrency slot or a retry. It also does not include the load of a local model that was not in memory: that time is in the header `X-Load-Seconds`. An evaluation reads latency from this header, so the load of the gateway does not change the latency of the model.
 
 ## Security model
 
