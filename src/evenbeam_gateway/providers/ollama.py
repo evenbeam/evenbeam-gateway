@@ -69,11 +69,7 @@ class OllamaProvider(Provider):
     async def is_loaded(self, model: str) -> bool:
         """An answer from the server in a millisecond or two."""
         try:
-            response = await self.client.get(
-                self._url("/ps"), timeout=self.LOADED_TIMEOUT_S
-            )
-            self.raise_for(response)
-            loaded = {item.get("name") for item in response.json().get("models") or []}
+            loaded = set(await self.list_loaded())
         except (httpx.HTTPError, UpstreamError, ValueError):
             return True  # not known: no time is taken off
         return bool(loaded & {model, f"{model}:latest"})
@@ -97,6 +93,14 @@ class OllamaProvider(Provider):
         models = response.json().get("models", [])
         self.cloud.learn(models)
         return models
+
+    async def list_loaded(self) -> list[str]:
+        """The models that are in memory now: they answer without a wait."""
+        response = await self.client.get(
+            self._url("/ps"), timeout=self.LOADED_TIMEOUT_S
+        )
+        self.raise_for(response)
+        return [str(m.get("name")) for m in response.json().get("models") or []]
 
     async def post_raw(
         self, path: str, body: dict[str, Any], timeout: float | None = None

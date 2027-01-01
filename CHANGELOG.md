@@ -3,6 +3,7 @@
 ## 1.1.0
 
 ### Added
+- `GET /api/ps`: the names of the local models that are in memory, if the key may use them.
 - A local model that is not in memory: the gateway sees it before the request (`/api/ps`) and reports the seconds of its load apart (`load_s` in `x_evenbeam`, header `X-Load-Seconds`). The time with the provider and the time to the first token do not include it.
 - Provider keys in the admin API. The gateway stores them encrypted (`GATEWAY_SECRET_FILE`, default `secret.key` next to `GATEWAY_STATE_FILE`) and never returns them.
 - Admin API for providers with the API of OpenAI, their models, and the address of Ollama. A change applies to the next request. A server on this computer (vLLM, LM Studio) is local: the egress mode `local-only` allows it.

@@ -36,6 +36,7 @@ class OllamaRoutes:
         self.router = APIRouter(prefix="/api", tags=["ollama"])
         routes = [
             ("/tags", self.list_tags, "GET"),
+            ("/ps", self.list_loaded, "GET"),
             ("/chat", self.chat, "POST"),
             ("/generate", self.generate, "POST"),
             ("/embed", self.embed, "POST"),
@@ -49,6 +50,18 @@ class OllamaRoutes:
             )
 
     # ------------------------------------------------------------- endpoints
+
+    async def list_loaded(self, request: Request) -> dict[str, Any]:
+        """The local models in memory that the key may use, by name only."""
+        key = self.service.authenticate(request)
+        provider = self.service.ollama_provider()
+        try:
+            loaded = await provider.list_loaded()
+        except self.service.UPSTREAM_ERRORS as exc:
+            raise GatewayError(
+                502, "upstream_unreachable", str(exc) or type(exc).__name__
+            ) from exc
+        return {"models": [{"name": n} for n in loaded if key.allows_model(n)]}
 
     async def list_tags(self, request: Request) -> dict[str, Any]:
         key = self.service.authenticate(request)
