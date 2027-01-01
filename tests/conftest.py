@@ -76,7 +76,11 @@ def base_config(**over) -> GatewayConfig:
 class FakeUpstreams:
     """One httpx transport that answers like Ollama, OpenAI and Anthropic."""
 
+    LOCAL_MODELS = ({"name": "qwen2.5:7b"}, {"name": "phi3:mini"})
+
     def __init__(self):
+        # Entries of models that Ollama sends to another computer.
+        self.cloud_models: list[dict[str, str]] = []
         self.requests: list[httpx.Request] = []
         self.ollama_down = False
         # The models in memory, and the load time that every answer reports.
@@ -91,7 +95,7 @@ class FakeUpstreams:
             raise httpx.ConnectError("no route", request=request)
         if url == "http://ollama/api/tags":
             return httpx.Response(
-                200, json={"models": [{"name": "qwen2.5:7b"}, {"name": "phi3:mini"}]}
+                200, json={"models": [*self.LOCAL_MODELS, *self.cloud_models]}
             )
         if url == "http://ollama/api/ps":
             return httpx.Response(

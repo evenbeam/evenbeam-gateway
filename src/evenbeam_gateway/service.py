@@ -266,6 +266,11 @@ class GatewayService:
         provider = self.config.providers[provider_name]
         return key.allows_model(model) and self.egress.allows(provider)
 
+    async def may_leave(self, provider_name: str, model: str) -> bool:
+        """False for a model that sends text to a host which egress blocks."""
+        host = await self.providers[provider_name].remote_host(model)
+        return host is None or self.egress.allows_host(host)
+
     async def model_owners(self) -> dict[str, str]:
         """Model name -> provider name, for aliases and default provider models."""
         owners = {alias: spec.provider for alias, spec in self.config.models.items()}
@@ -273,7 +278,8 @@ class GatewayService:
         if default:
             try:
                 for name in await self.providers[default].list_models():
-                    owners.setdefault(name, default)
+                    if await self.may_leave(default, name):
+                        owners.setdefault(name, default)
             except self.UPSTREAM_ERRORS:
                 logger.warning("Cannot list the models of provider %r.", default)
         return owners
@@ -311,6 +317,17 @@ class GatewayService:
                 403,
                 "egress_blocked",
                 f"Provider '{route.provider_name}' is outside the deployment and "
+                f"egress mode is '{self.egress.mode}'.",
+            )
+        remote = await self.providers[route.provider_name].remote_host(
+            route.upstream_model
+        )
+        if remote is not None and not self.egress.allows_host(remote):
+            self.reject(
+                key,
+                403,
+                "egress_blocked",
+                f"Model '{model}' runs at {remote}, outside the deployment, and "
                 f"egress mode is '{self.egress.mode}'.",
             )
         self._check_input_size(key, input_text)

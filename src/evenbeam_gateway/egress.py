@@ -5,6 +5,8 @@
   basis of the claim "evaluation data stays on the host".
 - ``allowlist``: local providers, plus remote providers whose base URL host
   is in ``egress.allowlist``.
+
+A cloud model of Ollama is not local: Ollama sends its text to ollama.com.
 """
 
 from __future__ import annotations
@@ -25,7 +27,8 @@ class EgressPolicy:
     def allows(self, provider: ProviderConfig) -> bool:
         if provider.local:
             return True
-        if self.config.mode == "local-only":
-            return False
-        host = urlparse(provider.base_url).hostname or ""
-        return host in self.config.allowlist
+        return self.allows_host(urlparse(provider.base_url).hostname or "")
+
+    def allows_host(self, host: str) -> bool:
+        """For text that leaves the deployment, also through a local server."""
+        return self.config.mode != "local-only" and host in self.config.allowlist

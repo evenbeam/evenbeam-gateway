@@ -9,15 +9,23 @@ from typing import Any
 
 import httpx
 
+from ..config import ProviderConfig
 from ..errors import UpstreamError
 from ..models import ChatMessages, ChatResult, StreamEvent
 from .base import Provider
+from .cloud_models import CloudModels
 
 
 class OllamaProvider(Provider):
     API_PREFIX = "/api"
     FORWARDED_OPTIONS = ("temperature", "top_p", "seed")
     LOADED_TIMEOUT_S = 2.0
+
+    def __init__(
+        self, name: str, config: ProviderConfig, client: httpx.AsyncClient
+    ) -> None:
+        super().__init__(name, config, client)
+        self.cloud = CloudModels()
 
     async def chat(self, model: str, request: dict[str, Any]) -> ChatResult:
         response = await self.client.post(
@@ -70,6 +78,15 @@ class OllamaProvider(Provider):
             return True  # not known: no time is taken off
         return bool(loaded & {model, f"{model}:latest"})
 
+    async def remote_host(self, model: str) -> str | None:
+        if not self.cloud.knows(model):
+            try:
+                await self.list_tags()
+            except (httpx.HTTPError, UpstreamError, ValueError):
+                # No list, so no answer either: the request itself fails.
+                return None
+        return CloudModels.HOST if self.cloud.holds(model) else None
+
     async def list_models(self) -> list[str]:
         return [model["name"] for model in await self.list_tags()]
 
@@ -77,7 +94,9 @@ class OllamaProvider(Provider):
         """Return the raw model entries of ``/api/tags``."""
         response = await self.client.get(self._url("/tags"), timeout=10)
         self.raise_for(response)
-        return response.json().get("models", [])
+        models = response.json().get("models", [])
+        self.cloud.learn(models)
+        return models
 
     async def post_raw(
         self, path: str, body: dict[str, Any], timeout: float | None = None

@@ -51,6 +51,11 @@ class Provider(ABC):
         that does not tell counts as ready."""
         return True
 
+    async def remote_host(self, model: str) -> str | None:
+        """Where the text goes when this provider sends the model's requests
+        to another computer. None: to its own address."""
+        return None
+
     async def list_models(self) -> list[str]:
         return []
 

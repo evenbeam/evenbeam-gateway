@@ -8,6 +8,9 @@
 - Admin API for providers with the API of OpenAI, their models, and the address of Ollama. A change applies to the next request. A server on this computer (vLLM, LM Studio) is local: the egress mode `local-only` allows it.
 - `PUT /admin/egress` also changes the mode. `EGRESS_LOCKED=true` keeps the mode of the installation.
 
+### Security
+- A cloud model of Ollama is outside the deployment: `local-only` refuses it and the lists of models do not show it. To use one, add `ollama.com` to the allowlist.
+
 ### Fixed
 - `/api/tags` lists the models of the other providers when Ollama does not answer.
 - The image owns `/var/lib/evenbeam-gateway`. Before, the gateway could not save a change to a Docker volume.

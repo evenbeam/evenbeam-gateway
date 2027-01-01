@@ -60,7 +60,12 @@ class OllamaRoutes:
             upstream, failed = [], exc
         else:
             failed = None
-        models = [m for m in upstream if key.allows_model(m.get("name", ""))]
+        models = [
+            m
+            for m in upstream
+            if key.allows_model(m.get("name", ""))
+            and await self.service.may_leave(provider.name, m.get("name", ""))
+        ]
         known = {m.get("name") for m in models}
         for alias, spec in self.service.config.models.items():
             if alias not in known and self.service.is_visible(
