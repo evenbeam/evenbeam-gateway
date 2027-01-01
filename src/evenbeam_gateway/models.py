@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, SecretStr, field_validator
 
 if TYPE_CHECKING:
     from .concurrency import SlotLease
@@ -31,6 +31,8 @@ class ApiKey(BaseModel):
     daily_tokens: int | None = None
     # Admin keys may download models.
     admin: bool = False
+    # After this time the gateway refuses the key; None: no end.
+    expires_at: AwareDatetime | None = None
 
     @classmethod
     def anonymous(cls) -> ApiKey:

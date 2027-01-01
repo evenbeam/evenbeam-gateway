@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -54,6 +55,8 @@ class KeyStore:
         digest = self.hash_key(raw)
         found = self._by_hash.get(digest)
         # compare_digest keeps the comparison time constant.
-        if found is not None and hmac.compare_digest(found.hash, digest):
-            return found
-        return None
+        if found is None or not hmac.compare_digest(found.hash, digest):
+            return None
+        if found.expires_at is not None and found.expires_at <= datetime.now(UTC):
+            return None
+        return found

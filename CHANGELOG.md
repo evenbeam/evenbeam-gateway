@@ -9,6 +9,7 @@
 - `PUT /admin/egress` also changes the mode. `EGRESS_LOCKED=true` keeps the mode of the installation.
 
 ### Security
+- A key can have an end (`expires_at`). Two keys of one service can work side by side, so a key changes without a stop.
 - The image is built from `uv.lock` with the hash of every package, and from a base image with a fixed digest.
 - A cloud model of Ollama is outside the deployment: `local-only` refuses it and the lists of models do not show it. To use one, add `ollama.com` to the allowlist.
 
