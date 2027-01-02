@@ -76,16 +76,30 @@ def base_config(**over) -> GatewayConfig:
 class FakeUpstreams:
     """One httpx transport that answers like Ollama, OpenAI and Anthropic."""
 
+    LOCAL_MODELS = ({"name": "qwen2.5:7b"}, {"name": "phi3:mini"})
+
     def __init__(self):
+        # Entries of models that Ollama sends to another computer.
+        self.cloud_models: list[dict[str, str]] = []
         self.requests: list[httpx.Request] = []
+        self.ollama_down = False
+        # The models in memory, and the load time that every answer reports.
+        self.loaded = ["qwen2.5:7b"]
+        self.load_duration = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         url = str(request.url)
         body = json.loads(request.content or b"{}") if request.method == "POST" else {}
+        if self.ollama_down and url.startswith("http://ollama"):
+            raise httpx.ConnectError("no route", request=request)
         if url == "http://ollama/api/tags":
             return httpx.Response(
-                200, json={"models": [{"name": "qwen2.5:7b"}, {"name": "phi3:mini"}]}
+                200, json={"models": [*self.LOCAL_MODELS, *self.cloud_models]}
+            )
+        if url == "http://ollama/api/ps":
+            return httpx.Response(
+                200, json={"models": [{"name": name} for name in self.loaded]}
             )
         if url == "http://ollama/api/chat":
             if body.get("stream"):
@@ -97,6 +111,7 @@ class FakeUpstreams:
                         "done": True,
                         "prompt_eval_count": 7,
                         "eval_count": 2,
+                        "load_duration": self.load_duration,
                     },
                 ]
                 return httpx.Response(
@@ -111,6 +126,7 @@ class FakeUpstreams:
                     "done_reason": "stop",
                     "prompt_eval_count": 7,
                     "eval_count": 2,
+                    "load_duration": self.load_duration,
                 },
             )
         if url == "http://ollama/api/generate":

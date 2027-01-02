@@ -289,6 +289,26 @@ def test_api_tags_alias_names_its_upstream_model_and_provider(make_client):
     assert alias["details"] == {"provider": "mock"}
 
 
+def test_the_other_models_stay_in_the_list_without_ollama(make_client, upstreams):
+    upstreams.ollama_down = True
+    with make_client(egress={"mode": "local-only"}) as c:
+        response = c.get("/api/tags", headers=auth("bot"))
+    assert response.status_code == 200
+    assert [m["name"] for m in response.json()["models"]] == ["mock"]
+
+
+def test_api_ps_names_the_loaded_models_that_the_key_may_use(make_client, upstreams):
+    upstreams.loaded = ["qwen2.5:7b", "private:1b"]
+    with make_client() as c:
+        response = c.get("/api/ps", headers=auth("bot"))
+        unknown = c.get("/api/ps")
+        upstreams.ollama_down = True
+        down = c.get("/api/ps", headers=auth("bot"))
+    assert response.json() == {"models": [{"name": "qwen2.5:7b"}]}
+    assert unknown.status_code == 401
+    assert down.status_code == 502
+
+
 def test_api_pull_needs_admin(make_client):
     with make_client() as c:
         r = c.post("/api/pull", json={"name": "phi3"}, headers=auth("ci"))

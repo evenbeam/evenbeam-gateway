@@ -13,8 +13,6 @@ _Formerly LLMOps Studio._
 
 **One controlled entry point for every LLM call: API keys, limits, egress control and p50/p95 metrics per agent.**
 
-> This README uses ASD-STE100 Simplified Technical English.
-
 ## Contents
 
 - [Highlights](#highlights)
@@ -27,6 +25,7 @@ _Formerly LLMOps Studio._
 - [Design decisions](#design-decisions)
 - [Tests](#tests)
 - [License](#license)
+- [Trademarks](#trademarks)
 
 ## Highlights
 
@@ -95,14 +94,19 @@ docker run -p 8080:8080 -v $PWD/config/keys.yaml:/etc/evenbeam-gateway/keys.yaml
 | GET | `/health` | Gives status, egress mode and the number of loaded keys. No key is necessary. |
 | GET | `/metrics` | Gives Prometheus metrics. |
 | GET | `/v1/models` | Lists the models that the key can use. |
-| POST | `/v1/chat/completions` | OpenAI chat format. `stream: true` gives server-sent events. With `stream_options.include_usage`, the last chunk has the tokens and `x_evenbeam: {upstream_s, first_token_s}`: the time with the provider and the time to the first token, without the waits for pacing, a slot or retries. |
+| POST | `/v1/chat/completions` | OpenAI chat format. `stream: true` gives server-sent events. With `stream_options.include_usage`, the last chunk has the tokens and `x_evenbeam: {upstream_s, first_token_s, load_s}`: the time with the provider and the time to the first token, without the waits for pacing, a slot or retries. `load_s` is the time to load a local model that was not in memory. The other two times do not include it. |
 | GET | `/api/tags` | Ollama model list with digests, filtered by the key. Aliases are added with their upstream model (`model`) and provider (`details.provider`). |
 | POST | `/api/chat`, `/api/generate` | Ollama format. Ollama models pass through. Other providers are translated. |
 | POST | `/api/embed`, `/api/embeddings` | Ollama embeddings. |
 | POST | `/api/show` | Ollama model details. |
 | POST | `/api/pull` | Downloads a model. Only admin keys can do this. |
 | GET | `/admin/providers` | Admin keys only. Each provider with its host, whether its API key is set (never the key) and whether egress allows it; the egress mode and allowlist. |
-| PUT | `/admin/egress` | Admin keys only. Replaces the allowlist of remote hosts now. With `GATEWAY_STATE_FILE`, the change stays after a restart and overrides the allowlist of the configuration. The egress mode does not change. |
+| PUT | `/admin/egress` | Admin keys only. Changes the egress mode and the allowlist of remote hosts now. With `GATEWAY_STATE_FILE`, the change stays after a restart and goes before the configuration. `EGRESS_LOCKED=true` refuses a change of the mode. |
+| PUT, DELETE | `/admin/providers/{name}/key` | Admin keys only. Stores an API key encrypted, or removes it. No answer contains a key. |
+| PUT, DELETE | `/admin/providers/{name}` | Admin keys only. Adds or removes a provider with the API of OpenAI. |
+| GET | `/admin/providers/{name}/models` | Admin keys only. The models that the provider offers. |
+| PUT, DELETE | `/admin/models/{alias}` | Admin keys only. Adds or removes the alias of a provider model. |
+| GET, PUT | `/admin/ollama` | Admin keys only. The Ollama in use and the ones found on this computer; PUT changes the address. |
 
 Send the key as `Authorization: Bearer <key>` or as `X-API-Key: <key>`.
 
@@ -135,6 +139,9 @@ The gateway reads one YAML file. Refer to [`config/gateway.example.yaml`](config
 | `GATEWAY_REQUIRE_AUTH` | `false` accepts requests without a key. Use only for local development. |
 | `EGRESS_MODE` | `local-only` or `allowlist`. |
 | `EGRESS_ALLOWLIST` | Comma-separated remote hosts for `allowlist` mode. |
+| `EGRESS_LOCKED` | `true`: nobody changes the egress mode with the admin API. |
+| `GATEWAY_STATE_FILE` | Changes of the admin API. Without it, a change goes away at a restart. |
+| `GATEWAY_SECRET_FILE` | The key that encrypts the stored provider keys. Default: `secret.key` next to the state file. |
 | `VALKEY_URL` | Shared limits for all replicas. Without it, limits are in memory. |
 | `<PROVIDER>_BASE_URL` | Overrides the URL of a provider, for example `OLLAMA_BASE_URL`. |
 | `MOCK_SEED` | Makes the mock latency sequence repeatable. |
@@ -182,7 +189,7 @@ providers:
 - If the provider asks for a longer wait than `max_retry_wait_s`, the caller gets the error at once.
 - The default is `max_retries: 0`: the error goes to the caller.
 
-A complete (not streamed) answer has the header `X-Upstream-Seconds`: the time with the provider. It does not include the wait for a start time, a concurrency slot or a retry. An evaluation reads latency from this header, so the load of the gateway does not change the latency of the model.
+A complete (not streamed) answer has the header `X-Upstream-Seconds`: the time with the provider. It does not include the wait for a start time, a concurrency slot or a retry. It also does not include the load of a local model that was not in memory: that time is in the header `X-Load-Seconds`. An evaluation reads latency from this header, so the load of the gateway does not change the latency of the model.
 
 ## Security model
 
@@ -231,3 +238,7 @@ The tests use a fake upstream transport. They need no network, no GPU and no Val
 ## License
 
 Evenbeam is licensed under the Apache License 2.0. Versions released before 2026-12-21 were published under the MIT License. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Trademarks
+
+The Evenbeam name and logo are not licensed under Apache 2.0 and may not be used to endorse or name derived products without permission.

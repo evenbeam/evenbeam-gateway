@@ -11,10 +11,10 @@ concurrency slot of the provider (it may wait for one).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
-import os
 import time
 from collections.abc import AsyncIterator
 from typing import Any, NoReturn
@@ -24,25 +24,31 @@ import httpx
 from fastapi import Request
 
 from .concurrency import MemorySlots, ProviderSlots, SlotLease
-from .config import EgressConfig, GatewayConfig
+from .config import GatewayConfig
 from .egress import EgressPolicy
 from .errors import GatewayError, UpstreamError
 from .keys import KeyStore
 from .limits import RateLimiter, TokenEstimator
+from .loads import ModelLoads
 from .metrics import GatewayMetrics
 from .models import (
     ApiKey,
     ChatResult,
-    GatewayState,
+    ModelStatus,
+    OllamaReport,
+    OllamaServer,
     ProviderReport,
     ProviderStatus,
     RequestContext,
     StreamEvent,
+    UpstreamModels,
 )
 from .pacing import MemoryPacer, ProviderPacer
 from .providers import OllamaProvider, Provider, ProviderFactory
 from .providers.retry import RetryWaits
+from .settings import LiveSettings
 from .state import StateFile
+from .vault import KeyVault
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +56,7 @@ logger = logging.getLogger(__name__)
 class GatewayService:
     UPSTREAM_ERRORS = (UpstreamError, httpx.HTTPError)
     BEARER_PREFIX = "bearer "
+    PROBE_TIMEOUT_S = 2.0
 
     def __init__(
         self,
@@ -65,28 +72,21 @@ class GatewayService:
         self.keys = keys
         self.limiter = limiter
         self.slots = slots or MemorySlots()
+        self.loads = ModelLoads()
         self.pacer = pacer or MemoryPacer()
         self.metrics = metrics
-        self.state = StateFile(config.state_file)
-        saved = self.state.load()
-        if saved.allowlist is not None:
-            config.egress = EgressConfig(
-                mode=config.egress.mode, allowlist=saved.allowlist
-            )
-        self.egress = EgressPolicy(config.egress)
+        self.settings = LiveSettings(
+            config, StateFile(config.state_file), KeyVault(config.secret_path)
+        )
         self.providers: dict[str, Provider] = {}
         self._transport = transport
-        self._clients: list[httpx.AsyncClient] = []
+        self._started = False
 
     # ------------------------------------------------------------- lifecycle
 
     async def start(self) -> None:
-        for name, provider_config in self.config.providers.items():
-            client = httpx.AsyncClient(
-                timeout=provider_config.timeout_s, transport=self._transport
-            )
-            self._clients.append(client)
-            self.providers[name] = ProviderFactory.build(name, provider_config, client)
+        self._started = True
+        self.sync_providers()
         if self.config.require_auth and len(self.keys) == 0:
             logger.warning(
                 "Authentication is on but no API keys are loaded (keys file: %r). "
@@ -95,14 +95,41 @@ class GatewayService:
             )
 
     async def stop(self) -> None:
-        for client in self._clients:
-            await client.aclose()
-        self._clients.clear()
+        self._started = False
+        for provider in self.providers.values():
+            await provider.client.aclose()
         self.providers.clear()
+
+    def sync_providers(self) -> None:
+        """Makes an adapter for each provider of the settings.
+
+        The adapter of a removed server stays for its running requests; no
+        new request can reach it.
+        """
+        if not self._started:
+            return
+        for name, provider_config in self.config.providers.items():
+            known = self.providers.get(name)
+            if known is not None and known.config is provider_config:
+                continue
+            client = httpx.AsyncClient(
+                timeout=provider_config.timeout_s, transport=self._transport
+            )
+            self.providers[name] = ProviderFactory.build(name, provider_config, client)
+
+    def refresh(self) -> None:
+        """Takes over a change that another replica wrote."""
+        if self.settings.reload():
+            self.sync_providers()
+
+    @property
+    def egress(self) -> EgressPolicy:
+        return EgressPolicy(self.config.egress)
 
     # ------------------------------------------------------------- access
 
     def authenticate(self, request: Request) -> ApiKey:
+        self.refresh()
         key = self.keys.lookup(self._raw_key(request))
         if key is not None:
             return key
@@ -133,25 +160,98 @@ class GatewayService:
                     local=provider.local,
                     host=urlparse(provider.base_url).hostname or "",
                     key_env=provider.api_key_env,
-                    key_set=bool(
-                        provider.api_key_env and os.getenv(provider.api_key_env)
-                    ),
+                    key_set=bool(provider.api_key),
+                    key_source=self.settings.key_source(name),
                     allowed=self.egress.allows(provider),
+                    added=provider.added,
                 )
             )
         return ProviderReport(
             egress_mode=self.egress.mode,
+            egress_locked=self.config.egress_locked,
             allowlist=list(self.config.egress.allowlist),
             providers=statuses,
+            models=[
+                ModelStatus(
+                    name=alias,
+                    provider=spec.provider,
+                    model=spec.model or alias,
+                    added=alias in self.settings.state.models,
+                )
+                for alias, spec in sorted(self.config.models.items())
+            ],
         )
 
-    def set_allowlist(self, hosts: list[str]) -> ProviderReport:
-        """Changes the egress allowlist now and keeps it in the state file."""
-        clean = sorted({host.strip().lower() for host in hosts if host.strip()})
-        self.config.egress = EgressConfig(mode=self.config.egress.mode, allowlist=clean)
-        self.egress = EgressPolicy(self.config.egress)
-        self.state.save(GatewayState(allowlist=clean))
-        return self.provider_report()
+    async def upstream_models(self, name: str) -> UpstreamModels:
+        """The models that a provider offers with the key that it has."""
+        provider = self.settings.provider(name)
+        if not self.egress.allows(provider):
+            raise GatewayError(
+                403, "egress_blocked", f"The traffic to '{name}' is blocked."
+            )
+        try:
+            models = await self.providers[name].list_models()
+        except self.UPSTREAM_ERRORS as exc:
+            raise self._unreachable(name, exc) from exc
+        return UpstreamModels(provider=name, models=sorted(models))
+
+    @staticmethod
+    def _unreachable(name: str, exc: Exception) -> GatewayError:
+        if isinstance(exc, UpstreamError) and exc.status in (401, 403):
+            return GatewayError(
+                502, "key_refused", f"Provider '{name}' refused the key."
+            )
+        detail = str(exc.status) if isinstance(exc, UpstreamError) else "no answer"
+        return GatewayError(
+            502, "upstream_unreachable", f"Provider '{name}': {detail}."
+        )
+
+    # ------------------------------------------------------------- Ollama
+
+    async def ollama_report(self) -> OllamaReport:
+        """The Ollama in use, and the servers found on this computer."""
+        name = self.settings.ollama_name()
+        if name is None:
+            raise GatewayError(404, "no_ollama", "No Ollama provider is configured.")
+        url = self.config.providers[name].base_url
+        servers = await asyncio.gather(
+            *(self.find_ollama(item) for item in self.settings.ollama_candidates())
+        )
+        found = [server for server in servers if server is not None]
+        return OllamaReport(
+            url=url,
+            connected=any(server.url == url for server in found),
+            changed=self.settings.state.ollama_url is not None,
+            found=found,
+        )
+
+    async def find_ollama(self, url: str) -> OllamaServer | None:
+        """The server at ``url``, or None when no Ollama answers there."""
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.PROBE_TIMEOUT_S, transport=self._transport
+            ) as client:
+                response = await client.get(f"{url}/api/tags")
+            models = response.json()["models"] if response.is_success else None
+            if models is None:
+                return None
+            names = sorted(str(model["name"]) for model in models)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
+        return OllamaServer(
+            url=url, models=names, this_computer=self.settings.on_this_computer(url)
+        )
+
+    async def set_ollama(self, url: str | None) -> OllamaReport:
+        """Uses the Ollama at ``url`` for the next request, if it answers."""
+        if url is not None:
+            url = self.settings.clean_url(url)
+            if await self.find_ollama(url) is None:
+                raise GatewayError(
+                    502, "ollama_unreachable", f"No Ollama answers at {url}."
+                )
+        self.settings.set_ollama(url)
+        return await self.ollama_report()
 
     def require_admin(self, key: ApiKey) -> None:
         if not key.admin:
@@ -166,6 +266,11 @@ class GatewayService:
         provider = self.config.providers[provider_name]
         return key.allows_model(model) and self.egress.allows(provider)
 
+    async def may_leave(self, provider_name: str, model: str) -> bool:
+        """False for a model that sends text to a host which egress blocks."""
+        host = await self.providers[provider_name].remote_host(model)
+        return host is None or self.egress.allows_host(host)
+
     async def model_owners(self) -> dict[str, str]:
         """Model name -> provider name, for aliases and default provider models."""
         owners = {alias: spec.provider for alias, spec in self.config.models.items()}
@@ -173,7 +278,8 @@ class GatewayService:
         if default:
             try:
                 for name in await self.providers[default].list_models():
-                    owners.setdefault(name, default)
+                    if await self.may_leave(default, name):
+                        owners.setdefault(name, default)
             except self.UPSTREAM_ERRORS:
                 logger.warning("Cannot list the models of provider %r.", default)
         return owners
@@ -211,6 +317,17 @@ class GatewayService:
                 403,
                 "egress_blocked",
                 f"Provider '{route.provider_name}' is outside the deployment and "
+                f"egress mode is '{self.egress.mode}'.",
+            )
+        remote = await self.providers[route.provider_name].remote_host(
+            route.upstream_model
+        )
+        if remote is not None and not self.egress.allows_host(remote):
+            self.reject(
+                key,
+                403,
+                "egress_blocked",
+                f"Model '{model}' runs at {remote}, outside the deployment, and "
                 f"egress mode is '{self.egress.mode}'.",
             )
         self._check_input_size(key, input_text)
@@ -313,6 +430,7 @@ class GatewayService:
 
     async def chat(self, context: RequestContext, body: dict[str, Any]) -> ChatResult:
         """Call the provider for a complete answer, then do the accounting."""
+        await self.loads.begin(context)
         context.mark_upstream_start()
         waits = RetryWaits.start()
         try:
@@ -321,8 +439,10 @@ class GatewayService:
             raise await self.fail(context, exc) from exc
         finally:
             context.retry_wait_s = waits.seconds
+            self.loads.end(context)
         context.mark_upstream_end()
         context.record_usage(result.prompt_tokens, result.completion_tokens)
+        context.record_load(result.load_s)
         await self.finish(context)
         return result
 
@@ -330,6 +450,7 @@ class GatewayService:
         self, context: RequestContext, body: dict[str, Any]
     ) -> AsyncIterator[StreamEvent]:
         """Stream the provider answer. The accounting runs when the stream ends."""
+        await self.loads.begin(context)
         context.mark_upstream_start()
         try:
             async for event in context.provider.stream(context.upstream_model, body):
@@ -339,6 +460,8 @@ class GatewayService:
                     context.record_usage(
                         event.prompt_tokens, event.completion_tokens or 0
                     )
+                if event.load_s:
+                    context.record_load(event.load_s)
                 yield event
         except self.UPSTREAM_ERRORS as exc:
             context.status = "upstream_error"
@@ -354,6 +477,7 @@ class GatewayService:
         if context.first_token_seen:
             return
         context.first_token_seen = True
+        self.loads.end(context)
         if context.upstream_started_at:
             context.first_token_seconds = max(
                 0.0,
@@ -389,6 +513,7 @@ class GatewayService:
         if context.finished:
             return
         context.finished = True
+        self.loads.end(context)
         ended_at = time.perf_counter()
         # The slot goes back first, so an accounting error cannot keep it.
         if context.slot is not None:

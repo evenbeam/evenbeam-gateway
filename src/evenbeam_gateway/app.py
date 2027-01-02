@@ -56,7 +56,12 @@ class GatewayApp:
         return cls().build()
 
     def build(self) -> FastAPI:
-        app = FastAPI(title=self.TITLE, version=__version__, lifespan=self._lifespan)
+        app = FastAPI(
+            title=self.TITLE,
+            version=__version__,
+            lifespan=self._lifespan,
+            openapi_url="/openapi.json" if self.service.config.api_docs else None,
+        )
         app.add_exception_handler(GatewayError, self._gateway_error)
         for routes in (
             SystemRoutes(self.service),

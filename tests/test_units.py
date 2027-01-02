@@ -1,5 +1,6 @@
 import asyncio
 import statistics
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -125,3 +126,19 @@ def test_chat_messages_text():
     assert ChatMessages.normalize([{"content": "x"}]) == [
         {"role": "user", "content": "x"}
     ]
+
+
+def test_a_key_with_an_end():
+    now = datetime.now(UTC)
+    store = KeyStore(
+        [
+            ApiKey(
+                name=name,
+                hash=KeyStore.hash_key(name),
+                expires_at=now + timedelta(hours=hours),
+            )
+            for name, hours in (("old", -1), ("leaving", 1))
+        ]
+    )
+    assert store.lookup("old") is None
+    assert store.lookup("leaving") is not None

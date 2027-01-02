@@ -64,7 +64,10 @@ class OpenAIFormat:
                 "usage": self.usage(context),
                 "x_evenbeam": {
                     "upstream_s": context.upstream_seconds(),
-                    "first_token_s": context.first_token_seconds,
+                    "first_token_s": context.first_token_time(),
+                    # Seconds to bring a cold model into memory; not in the
+                    # two times above.
+                    "load_s": context.load_s,
                 },
             }
         )

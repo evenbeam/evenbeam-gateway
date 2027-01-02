@@ -5,14 +5,16 @@ from __future__ import annotations
 import fnmatch
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, SecretStr, field_validator
 
 if TYPE_CHECKING:
     from .concurrency import SlotLease
     from .config import ProviderConfig
     from .providers.base import Provider
+
+EgressMode = Literal["local-only", "allowlist"]
 
 
 class ApiKey(BaseModel):
@@ -29,6 +31,8 @@ class ApiKey(BaseModel):
     daily_tokens: int | None = None
     # Admin keys may download models.
     admin: bool = False
+    # After this time the gateway refuses the key; None: no end.
+    expires_at: AwareDatetime | None = None
 
     @classmethod
     def anonymous(cls) -> ApiKey:
@@ -70,6 +74,8 @@ class ChatResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: str = "stop"
+    # Seconds that the server says it needed to have the model in memory.
+    load_s: float = 0.0
 
 
 @dataclass
@@ -80,6 +86,7 @@ class StreamEvent:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: str | None = None
+    load_s: float = 0.0
 
 
 @dataclass
@@ -107,8 +114,14 @@ class RequestContext:
     paced_s: float = 0.0
     # Seconds that retries after a 429 or 5xx slept inside the upstream call.
     retry_wait_s: float = 0.0
+    # The model was not in memory when the request came.
+    cold: bool = False
+    load_ended: bool = False
+    # Seconds of a cold request until the model was in memory.
+    load_s: float = 0.0
 
     UPSTREAM_SECONDS_HEADER: ClassVar[str] = "X-Upstream-Seconds"
+    LOAD_SECONDS_HEADER: ClassVar[str] = "X-Load-Seconds"
 
     @property
     def total_tokens(self) -> int:
@@ -125,8 +138,20 @@ class RequestContext:
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
 
+    def record_load(self, load_s: float) -> None:
+        """A server reports some load time for a model in memory too: that
+        is part of each answer and stays in its time."""
+        if self.cold:
+            self.load_s = load_s
+
+    def first_token_time(self) -> float | None:
+        if self.first_token_seconds is None:
+            return None
+        return max(0.0, self.first_token_seconds - self.load_s)
+
     def upstream_seconds(self) -> float | None:
-        """Time with the provider, without retry waits.
+        """Time with the provider, without retry waits and without the load
+        of a model that was not in memory.
 
         Pacing, slot and retry waits are queueing: they depend on the load
         of the gateway, not on the model. An evaluation measures the model.
@@ -134,13 +159,16 @@ class RequestContext:
         if not (self.upstream_started_at and self.upstream_ended_at):
             return None
         elapsed = self.upstream_ended_at - self.upstream_started_at
-        return max(0.0, elapsed - self.retry_wait_s)
+        return max(0.0, elapsed - self.retry_wait_s - self.load_s)
 
     def timing_headers(self) -> dict[str, str]:
         seconds = self.upstream_seconds()
         if seconds is None:
             return {}
-        return {self.UPSTREAM_SECONDS_HEADER: f"{seconds:.4f}"}
+        headers = {self.UPSTREAM_SECONDS_HEADER: f"{seconds:.4f}"}
+        if self.load_s:
+            headers[self.LOAD_SECONDS_HEADER] = f"{self.load_s:.4f}"
+        return headers
 
     def overhead_seconds(self, ended_at: float) -> float | None:
         """Time spent in the gateway outside the upstream call."""
@@ -198,10 +226,29 @@ class ChatMessages:
         ]
 
 
+class AddedProvider(BaseModel):
+    """An OpenAI-compatible server that an admin added in the app."""
+
+    base_url: str
+
+
+class AddedModel(BaseModel):
+    """A model name that an admin added in the app."""
+
+    provider: str
+    model: str
+
+
 class GatewayState(BaseModel):
     """Admin changes that outlive a restart. None: not changed."""
 
     allowlist: list[str] | None = None
+    egress_mode: EgressMode | None = None
+    ollama_url: str | None = None
+    # Provider -> encrypted key.
+    keys: dict[str, str] = Field(default_factory=dict)
+    providers: dict[str, AddedProvider] = Field(default_factory=dict)
+    models: dict[str, AddedModel] = Field(default_factory=dict)
 
 
 class ProviderStatus(BaseModel):
@@ -213,16 +260,85 @@ class ProviderStatus(BaseModel):
     host: str
     key_env: str
     key_set: bool
+    # app: entered by an admin; env: from the environment; none: no key.
+    key_source: Literal["app", "env", "none"]
     allowed: bool
+    # True: an admin added the server; it can be removed.
+    added: bool = False
+
+
+class ModelStatus(BaseModel):
+    """A model name with a provider other than the default one."""
+
+    name: str
+    provider: str
+    model: str
+    added: bool
 
 
 class ProviderReport(BaseModel):
     egress_mode: str
+    egress_locked: bool = False
     allowlist: list[str]
     providers: list[ProviderStatus]
+    models: list[ModelStatus] = Field(default_factory=list)
 
 
 class EgressChange(BaseModel):
-    """The hosts of remote providers that the gateway may reach."""
+    """The egress mode and the hosts that the gateway may reach. A field
+    that is not in the request does not change."""
 
-    allowlist: list[str] = Field(max_length=50)
+    mode: EgressMode | None = None
+    allowlist: list[str] | None = Field(default=None, max_length=50)
+
+
+class ProviderKeyChange(BaseModel):
+    """A new key of a provider. The gateway stores it encrypted."""
+
+    key: SecretStr = Field(min_length=8, max_length=500)
+
+    @field_validator("key")
+    @classmethod
+    def _key_fits_a_header(cls, value: SecretStr) -> SecretStr:
+        text = value.get_secret_value().strip()
+        if not text or not all("!" <= char <= "~" for char in text):
+            raise ValueError("a key has no spaces and only ASCII characters")
+        return SecretStr(text)
+
+
+class ProviderAdd(BaseModel):
+    base_url: str = Field(min_length=8, max_length=300)
+
+
+class ModelAdd(BaseModel):
+    provider: str = Field(min_length=1, max_length=64)
+    model: str = Field(min_length=1, max_length=200)
+
+
+class OllamaChange(BaseModel):
+    """The address of Ollama. None: the first one of the installation."""
+
+    url: str | None = Field(default=None, max_length=300)
+
+
+class OllamaServer(BaseModel):
+    """An address with an answer from Ollama."""
+
+    url: str
+    models: list[str]
+    # True: the server runs on the computer of the gateway.
+    this_computer: bool
+
+
+class OllamaReport(BaseModel):
+    url: str
+    connected: bool
+    changed: bool
+    found: list[OllamaServer]
+
+
+class UpstreamModels(BaseModel):
+    """The models that a provider offers."""
+
+    provider: str
+    models: list[str]
